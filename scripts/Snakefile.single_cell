@@ -1,0 +1,176 @@
+import pandas as pd
+import os
+import re
+
+sample_name = config["sample_name"]
+base_dir = config["base_dir"]
+bulk_bam = config["bulk_bam"]
+bulk_bam_index = config["bulk_bam_index"]
+ref_fasta = config["ref_fasta"]
+fastq_R1 = config["fastq_R1"]
+fastq_R2 = config["fastq_R2"]
+gnomad_file = config["gnomad_file"]
+ref_mask_bed = config["ref_mask_bed"]
+barcodes_list = config["barcodes_list"]
+barcodes_dir = config["barcodes_dir"] 
+pipeline_dir = config["pipeline_dir"]
+region_file = config["region_file"]
+
+df = pd.read_table(barcodes_list, header = None)
+barcodes = df[0].values
+num_bams = 2*len(barcodes)
+chromosomes = range(1,23) 
+df = pd.read_table(region_file, header=None)
+regions = df[0].astype(str) + ":" + df[1].astype(str) + "-" + df[2].astype(str)
+
+print(sample_name)
+
+# Rule definitions
+
+rule all:
+    input:
+        final_calls = base_dir + "/" + sample_name + ".snv_calls.txt"
+
+
+rule preprocess_mem:
+    input:
+        fastq_R1 = fastq_R1,
+        fastq_R2 = fastq_R2,
+        ref_fasta = ref_fasta
+    threads: 4
+    resources:
+        runtime = 720, 
+        mem_mb = 28000
+    output:
+        pre_mem_bam = base_dir + "/" + sample_name + ".mem.bam",
+        pre_mem_bam_index = base_dir + "/" + sample_name + ".mem.bam.bai"
+    shell:
+        "set -euo pipefail \n"
+        "module load gcc/14.2.0 bwa/0.7.18 samtools/1.21 \n"
+        "ulimit -S -n 4096 \n"
+        "seqtk mergepe {input.fastq_R1} {input.fastq_R2} | "
+        "{pipeline_dir}/preprocess - | bwa mem -Cpt{threads} {input.ref_fasta} - | samtools view -uS - | "
+        "sambamba sort /dev/stdin -o /dev/stdout -m 8GB --tmpdir {base_dir}/tmp > {base_dir}/{sample_name}.mem.bam \n"
+        "samtools index {base_dir}/{sample_name}.mem.bam"
+
+
+rule preprocess_mm2:
+    input:
+        fastq_R1 = fastq_R1,
+        fastq_R2 = fastq_R2,
+        ref_fasta = ref_fasta
+    threads: 4
+    resources:
+        runtime = 720,  
+        mem_mb = 28000
+    output:
+        pre_mm2_bam = base_dir + "/" + sample_name + ".mm2.bam",
+        pre_mm2_bam_index = base_dir + "/" + sample_name + ".mm2.bam.bai"
+    shell:
+        "module load gcc/14.2.0 samtools/1.21 \n"
+        "ulimit -S -n 4096 \n"
+        "seqtk mergepe {input.fastq_R1} {input.fastq_R2} | "
+        "{pipeline_dir}/preprocess - | minimap2 {input.ref_fasta} -a -x sr -t {threads} -y - | samtools view -uS - | "
+        "sambamba sort /dev/stdin -o /dev/stdout -m 8GB --tmpdir {base_dir}/tmp > {base_dir}/{sample_name}.mm2.bam \n"
+        "samtools index {base_dir}/{sample_name}.mm2.bam"
+
+
+rule split_bams:
+    input:
+        bam = base_dir+"/{bam_name}.bam",
+        barcode_files = expand(barcodes_dir+"/META-CS_fwdrev_barcodes_{barcode}.txt", barcode=barcodes)
+    params:
+        BCs = expand("{barcode}", barcode=barcodes)
+    threads: 4
+    resources:
+        runtime = 360, 
+        mem_mb = 1000
+    output:
+        barcode_bam = expand(base_dir+"/barcode_bams/{{bam_name}}.{barcode}.bam", barcode=barcodes),
+        barcode_bai = expand(base_dir+"/barcode_bams/{{bam_name}}.{barcode}.bam.bai", barcode=barcodes)
+    shell:
+        "module load gcc/14.2.0 samtools/1.21 \n"
+        "BCs=( {params.BCs} ) \n"
+        "files=( {input.barcode_files} ) \n"
+        "for i in ${{!BCs[@]}}; do \n"
+        "BC=${{BCs[i]}} \n"
+        "BC_file=${{files[i]}} \n"
+        "samtools view -b -h --tag-file BC:${{BC_file}} {input.bam} > {base_dir}/barcode_bams/{wildcards.bam_name}.${{BC}}.bam && "
+        "samtools index {base_dir}/barcode_bams/{wildcards.bam_name}.${{BC}}.bam & \n"
+        "if [ $(($i % 4)) -eq 3 ]; then wait; fi \n"
+        "done \n"
+        "wait"
+
+
+rule create_rep_file:
+    input:
+        mem_bams = expand("{base_dir}/barcode_bams/{sample_name}.mem.{barcode}.bam", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        mm2_bams = expand("{base_dir}/barcode_bams/{sample_name}.mm2.{barcode}.bam", base_dir=base_dir, sample_name=sample_name, barcode=barcodes)
+    threads: 1
+    resources:
+        runtime = 10,
+        mem_mb = 200
+    output:
+        rep_file = base_dir + "/rep_file.txt"
+    shell:
+        "paste -d '\t' <(printf '%s\n' {input.mem_bams}) <(printf '%s\n' {input.mm2_bams}) > {base_dir}/rep_file.txt"
+
+
+rule merge_pileup:
+    input:
+        sample_vcf_by_region = expand(base_dir + "/" + sample_name + ".region{region_num}.vcf", region_num=range(1, len(regions)+1))
+    threads: 1
+    resources:
+        runtime=60,
+        mem_mb=200
+    output:
+        sample_vcf=base_dir + "/" + sample_name + ".vcf.gz"
+    shell:
+        "module load gcc/14.2.0 htslib/1.21 bcftools/1.21 \n"
+        "bcftools concat -Oz -o {base_dir}/{sample_name}.vcf.gz {input.sample_vcf_by_region} && "
+        "bcftools index -t {base_dir}/{sample_name}.vcf.gz && "
+        "rm {input.sample_vcf_by_region}"
+
+
+rule pileup_by_region:
+    input:
+        mem_bams = expand("{base_dir}/barcode_bams/{sample_name}.mem.{barcode}.bam", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        mem_bams_index = expand("{base_dir}/barcode_bams/{sample_name}.mem.{barcode}.bam.bai", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        mm2_bams = expand("{base_dir}/barcode_bams/{sample_name}.mm2.{barcode}.bam", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        mm2_bams_index = expand("{base_dir}/barcode_bams/{sample_name}.mm2.{barcode}.bam.bai", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        bulk_bam = bulk_bam,
+        bulk_bam_index = bulk_bam_index,
+        ref_mask_bed = ref_mask_bed,
+        ref_fasta = ref_fasta
+    params:
+        merged_bams = expand("{base_dir}/barcode_bams/{sample_name}.mem.{barcode}.bam {base_dir}/barcode_bams/{sample_name}.mm2.{barcode}.bam", base_dir=base_dir, sample_name=sample_name, barcode=barcodes),
+        region_arg = lambda wildcards: regions[int(wildcards.region_num) - 1]
+    threads: 1
+    resources:
+        runtime = 720, 
+        mem_mb = 1000
+    output:
+        sample_vcf_by_region = base_dir + "/" + sample_name + ".region{region_num}.vcf"
+    shell:
+        "module load gcc/14.2.0 htslib/1.21 bcftools/1.21 \n"
+        "{pipeline_dir}/pileup -r {params.region_arg} -nL{num_bams} -P20 -b {input.ref_mask_bed} -C -q20,30 -Q20,30 -s4 -c -v -f {input.ref_fasta} {input.bulk_bam} {params.merged_bams} > {base_dir}/{sample_name}.region{wildcards.region_num}.vcf"
+
+
+rule snv_calling:
+    input:
+        vcf = base_dir + "/" + sample_name + ".vcf.gz",
+        gnomad_file = gnomad_file,
+        rep_file = base_dir + "/rep_file.txt"
+    threads: 1
+    resources:
+        runtime = 120, 
+        mem_mb = 3000 
+    output:
+        final_calls = base_dir + "/" + sample_name + ".snv_calls.txt"
+    shell:
+        "set -euo pipefail \n"
+        "module load gcc/14.2.0 \n"
+        "k8 {pipeline_dir}/call_snv.js -B0.8 -a4 -s2 -r {input.rep_file} -v {input.gnomad_file} -u {input.vcf} > {base_dir}/{sample_name}.snv_calls.txt"
+
+
+
